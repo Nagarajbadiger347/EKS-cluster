@@ -1,0 +1,118 @@
+spec:
+  inputs:
+    build_tags:
+      default: ""
+      description: Comma separated list of tags to publish for the current docker build
+    build_version:
+      default: ${CI_COMMIT_SHORT_SHA}
+      description: Override this if you do not use your git hash for your version
+    docker_registry:
+      default: harbor.vnerd.com
+      description: Docker registry
+    docker_registry_token:
+      default: ${DOCKER_REGISTRY_TOKEN}
+      description: Robot user auth token for the Docker registry
+    docker_registry_user:
+      default: ${DOCKER_REGISTRY_USER}
+      description: Robot user for the Docker registry
+    docker_service_timeout:
+      default: 60s
+      description: Timeout duration while checking for Docker service to be up
+    dockerfile_path:
+      default: Dockerfile
+      description: Path to the Dockerfile to use
+    export_env:
+      default: "true"
+      description: Export certain build states into the env for later jobs.
+    extra_build_opts:
+      default: ""
+      description: Additional flags and options to pass into the 'docker build' command.
+    harbor_project:
+      default: library
+      description: Harbor project path. Typically your bounded context name
+    image_name:
+      description: Docker image name
+    job_name:
+      default: dockerBuild
+      description: The job name. Prefixing with a '.' will prevent this job from automatically running in your pipeline
+    multi_stage:
+      default: ""
+      description: Comma separated list of build targets/stages for a multi-stage Docker build + publish
+    pull_first:
+      default: true
+      description: DEPRECATED - Whether to perform a `docker pull` before building
+      type: boolean
+    push_image:
+      default: "true"
+      description: Push docker image (set to false for running something like a `docker build --target test`)
+    rules:
+      default:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      description: CI job rules
+      type: array
+    stage:
+      default: build
+      description: CI stage to run this job
+    work_dir:
+      default: ''
+      description: Working directory path within your repository
+
+---
+'$[[ inputs.job_name ]]':
+  tags:
+    - ps
+    - docker
+  image: harbor.vnerd.com/proxy/library/docker:cli
+  stage: $[[ inputs.stage ]]
+  script:
+    - if [ ! -z "$[[ inputs.work_dir ]]" ]; then cd $[[ inputs.work_dir ]]; fi
+    - echo "$[[ inputs.docker_registry_token ]]" | docker login $[[ inputs.docker_registry ]] -u $[[ inputs.docker_registry_user ]] --password-stdin
+    - timeout $[[ inputs.docker_service_timeout ]] sh -c "until docker info > /dev/null 2>&1; do echo 'Waiting for docker daemon at ${DOCKER_HOST} ...' && sleep 1; done"
+    - |
+      if [ -n "$[[ inputs.multi_stage ]]" ]; then
+        for build_target in $(echo $[[ inputs.multi_stage ]] | sed "s/,/ /g")
+        do
+          docker build \
+          --target $build_target --cache-from ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target:latest \
+          --tag ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target:$[[ inputs.build_version ]] \
+          --tag ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target:latest \
+          --file $[[ inputs.dockerfile_path ]] $[[ inputs.extra_build_opts ]] \
+          ./
+          if [ -n "$[[ inputs.build_tags ]]" ]; then
+            for build_tag in $(echo $[[ inputs.build_tags ]] | sed "s/,/ /g")
+            do
+              docker image tag ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target:$build_tag
+            done
+          fi
+          if [ $[[ inputs.push_image ]] = true ]; then docker push --all-tags ${DOCKER_IMAGE_REGISTRY_PATH}-$build_target ; fi
+        done
+      else
+        docker build \
+        --tag ${DOCKER_IMAGE_REGISTRY_PATH}:$[[ inputs.build_version ]] \
+        --tag ${DOCKER_IMAGE_REGISTRY_PATH}:latest \
+        --file $[[ inputs.dockerfile_path ]] $[[ inputs.extra_build_opts ]] \
+        ./
+        if [ -n "$[[ inputs.build_tags ]]" ]; then
+          for build_tag in $(echo $[[ inputs.build_tags ]] | sed "s/,/ /g")
+          do
+            docker image tag ${DOCKER_IMAGE_REGISTRY_PATH} ${DOCKER_IMAGE_REGISTRY_PATH}:$build_tag
+          done
+        fi
+        if [ $[[ inputs.push_image ]] = true ]; then docker push --all-tags ${DOCKER_IMAGE_REGISTRY_PATH} ; fi
+      fi
+    - touch ${CI_PROJECT_DIR}/docker_build.env
+    - |
+      if [ $[[ inputs.export_env ]] = true ]; then
+        echo "BUILD_VERSION=$[[ inputs.build_version ]]" >> ${CI_PROJECT_DIR}/docker_build.env
+        echo "DOCKER_BUILD_IMAGE_PATH=${DOCKER_IMAGE_REGISTRY_PATH}" >> ${CI_PROJECT_DIR}/docker_build.env
+      fi
+  artifacts:
+    reports:
+      dotenv: docker_build.env
+  variables:
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+    DOCKER_HOST: tcp://localhost:2376
+    DOCKER_IMAGE_REGISTRY_PATH: $[[ inputs.docker_registry ]]/$[[ inputs.harbor_project ]]/$[[ inputs.image_name ]]
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: 1
+  rules: $[[ inputs.rules ]]

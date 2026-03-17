@@ -1,0 +1,115 @@
+spec:
+  inputs:
+    aws_eks_cluster_name:
+      description: EKS cluster name (e.g. `is-app-eks`).
+    aws_iam_role_arn:
+      description: Bounded Context IAM role for CI deploy. See docs for instructions on setting up this role.
+    aws_region:
+      default: us-west-2
+      description: AWS region of the EKS cluster.
+    build_version:
+      default: ${CI_COMMIT_SHORT_SHA}
+      description: Override this if you do not use your git hash for your version. You can use the exported `$BUILD_VERSION` env var if you are using the docker-build component.
+    environment:
+      default: staging
+      description: Deploy environment name. Typically one of `staging` or `production`. This will affect which CI/CD variables are available to this job.
+    helm_chart_name:
+      description: Helm chart name. Internal charts available at https://github.com/ps-dev/charts
+    helm_chart_version:
+      default: ''
+      description: Chart version (defaults to latest).
+    helm_release_name:
+      description: Name for the helm release. Typically something like `<bounded-context>-<application>`.
+    helm_repo:
+      default: oci://harbor.vnerd.com/library
+      description: OCI Helm chart repository
+    helm_set_literal_values:
+      default: secret.NONE=none
+      description: Set a literal STRING value on the command line with `helm upgrade --set-literal`
+    helm_set_values:
+      default: secret.NONE=none
+      description: Set values on the command line with `helm upgrade --set`
+    helm_target_namespace:
+      description: Kubernetes namespace to deploy to. Typically the bounded context name.
+    helm_timeout:
+      default: 300s
+      description: Timeout duration for a helm upgrade to fail and rollback.
+    helm_values_file:
+      default: ''
+      description: YAML file for helm chart values.
+    job_name:
+      default: helmDeploy
+      description: The job name. Prefixing with a '.' will prevent this job from automatically running in your pipeline.
+    rules:
+      default:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      description: CI job rules
+      type: array
+    stage:
+      default: deploy
+      description: CI stage to run this job
+
+---
+'$[[ inputs.job_name ]]':
+  tags:
+    - ps
+  image: harbor.vnerd.com/gitlab-ci-catalog/helm-deploy:latest
+  stage: $[[ inputs.stage ]]
+  environment: $[[ inputs.environment ]]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com
+  before_script:
+    - >
+      CREDS=($(aws sts assume-role-with-web-identity
+      --role-arn $[[ inputs.aws_iam_role_arn ]]
+      --role-session-name "gitlab-${CI_PROJECT_ID}-${CI_PIPELINE_ID}"
+      --web-identity-token ${GITLAB_OIDC_TOKEN}
+      --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]'
+      --output text))
+    - echo "AWS_ACCESS_KEY_ID=${CREDS[0]}" > aws.env
+    - echo "AWS_SECRET_ACCESS_KEY=${CREDS[1]}" >> aws.env
+    - echo "AWS_SESSION_TOKEN=${CREDS[2]}" >> aws.env
+    - set -a
+    - source aws.env
+    - aws sts get-caller-identity --no-cli-pager
+    - aws eks update-kubeconfig --region $[[ inputs.aws_region ]] --name $[[ inputs.aws_eks_cluster_name ]]
+    - kubectl config set-context --current --namespace=$[[ inputs.helm_target_namespace ]]
+  script:
+    - helm upgrade
+        --atomic
+        --install
+        --wait
+        --timeout $[[ inputs.helm_timeout ]]
+        --set "$[[ inputs.helm_set_values ]]"
+        --set-literal "$[[ inputs.helm_set_literal_values ]]"
+        $[[ inputs.helm_release_name ]]
+        $[[ inputs.helm_repo ]]/$[[ inputs.helm_chart_name ]]
+        -f $[[ inputs.helm_values_file ]]
+        --version "$[[ inputs.helm_chart_version ]]" || FAILED=true
+    - |
+      if [ "$FAILED" = true ]; then
+        export JOB_START_EPOCH=$(date -d "$(echo ${CI_JOB_STARTED_AT} | sed 's/T/ /; s/Z//')" +%s000) JOB_END_EPOCH=$(date +%s000)
+        failure_log="$(
+        cat <<EOF
+      \e[35mThis deployment failed. Here are some logs to help you troubleshoot.\e[0m
+      \e[35m--------------------------------------------------------------------\e[0m
+      \e[93mEvent logs for '$[[ inputs.helm_target_namespace ]]' namespace:\e[0m
+      $(kubectl get events --namespace $[[ inputs.helm_target_namespace ]] --sort-by=.metadata.creationTimestamp | awk "NR==1 || /$[[ inputs.helm_release_name ]]/" | tail -n 10)
+      \e[93mPod stderr logs for '$[[ inputs.helm_release_name ]]' release:\e[0m
+      https://shared-grafana.vnerd.com/explore?schemaVersion=1&panes=%7B%22xyz%22%3A%7B%22datasource%22%3A%22Loki%20$[[ inputs.aws_eks_cluster_name ]]%20eplur-${CI_ENVIRONMENT_TIER}%22%2C%22queries%22%3A%5B%7B%22expr%22%3A%22%7Bnamespace%3D%5C%22$[[ inputs.helm_target_namespace ]]%5C%22%2C%20release%3D%5C%22$[[ inputs.helm_release_name ]]%5C%22%2C%20stream%3D%5C%22stderr%5C%22%7D%22%7D%5D%2C%22range%22:%7B%22to%22:%22$JOB_END_EPOCH%22,%22from%22:%22$JOB_START_EPOCH%22%7D%7D%7D
+      \e[93mPod stdout logs for '$[[ inputs.helm_release_name ]]' release:\e[0m
+      https://shared-grafana.vnerd.com/explore?schemaVersion=1&panes=%7B%22xyz%22%3A%7B%22datasource%22%3A%22Loki%20$[[ inputs.aws_eks_cluster_name ]]%20eplur-${CI_ENVIRONMENT_TIER}%22%2C%22queries%22%3A%5B%7B%22expr%22%3A%22%7Bnamespace%3D%5C%22$[[ inputs.helm_target_namespace ]]%5C%22%2C%20release%3D%5C%22$[[ inputs.helm_release_name ]]%5C%22%2C%20stream%3D%5C%22stdout%5C%22%7D%22%7D%5D%2C%22range%22:%7B%22to%22:%22$JOB_END_EPOCH%22,%22from%22:%22$JOB_START_EPOCH%22%7D%7D%7D
+      \e[93mCluster logs for '$[[ inputs.helm_release_name ]]':\e[0m
+      https://shared-grafana.vnerd.com/explore?schemaVersion=1&panes=%7B%22xyz%22%3A%7B%22datasource%22%3A%22Loki%20$[[ inputs.aws_eks_cluster_name ]]%20eplur-${CI_ENVIRONMENT_TIER}%22%2C%22queries%22%3A%5B%7B%22expr%22%3A%22%7Bnamespace%3D%5C%22ps-system%5C%22%7D%20%7C%3D%20%60$[[ inputs.helm_release_name ]]%60%22%7D%5D%2C%22range%22:%7B%22to%22:%22$JOB_END_EPOCH%22,%22from%22:%22$JOB_START_EPOCH%22%7D%7D%7D
+      EOF
+        )"
+        echo -e "$failure_log" | tee ${CI_JOB_NAME_SLUG}.color.failure.log | sed 's/\x1b\[[0-9;]*m//g' > ${CI_JOB_NAME_SLUG}.failure.log && cat ${CI_JOB_NAME_SLUG}.color.failure.log
+        exit 1
+      fi
+  artifacts:
+    paths:
+      - "*.failure.log"
+    when: always
+  rules: $[[ inputs.rules ]]
+
